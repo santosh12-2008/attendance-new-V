@@ -272,13 +272,13 @@ export default function StudentDashboard({ user, token, currentMonth, activeSeme
       {/* 1. Student Profile Details Card */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-100">
-          <div className="flex items-center space-x-4">
-            <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 text-white flex items-center justify-center text-2xl font-black shadow-md">
+          <div className="flex items-center space-x-3 sm:space-x-4 min-w-0">
+            <div className="shrink-0 w-12 h-12 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 text-white flex items-center justify-center text-2xl font-black shadow-md">
               {student.name.charAt(0)}
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl sm:text-2xl font-black text-slate-900 whitespace-nowrap">{student.name}</h2>
+                <h2 className="text-xl sm:text-2xl font-black text-slate-900 break-words min-w-0">{student.name}</h2>
                 {student.is_dropped ? (
                   <span className="bg-rose-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider shrink-0 shadow-2xs">
                     DROPPED

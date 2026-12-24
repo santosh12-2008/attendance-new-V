@@ -71,19 +71,19 @@ export default function ClassStatisticsModal({ isOpen, onClose, currentMonth, on
       <div className="bg-white w-full max-w-4xl max-h-[92vh] rounded-3xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden animate-in zoom-in-95">
 
         {/* Modal Header */}
-        <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-900 text-white shrink-0">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-600 flex items-center justify-center font-black text-white shadow-xs">
+        <div className="relative p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 text-white shrink-0">
+          <div className="flex items-center space-x-3 pr-10 sm:pr-0 min-w-0">
+            <div className="shrink-0 w-10 h-10 rounded-xl bg-amber-600 flex items-center justify-center font-black text-white shadow-xs">
               <BarChart3 className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-base font-black tracking-tight">Class Attendance Statistics & Analytics</h3>
                 <span className="bg-amber-500/20 text-amber-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-full border border-amber-500/30">
                   AUCE(A) CSE
                 </span>
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="hidden sm:block text-xs text-slate-400">
                 Transparent class performance, subject-wise attendance, and admission category distribution.
               </p>
             </div>
@@ -109,7 +109,7 @@ export default function ClassStatisticsModal({ isOpen, onClose, currentMonth, on
 
             <button
               onClick={onClose}
-              className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+              className="absolute top-4 right-3 sm:static p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>

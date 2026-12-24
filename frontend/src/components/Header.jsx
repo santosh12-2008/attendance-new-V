@@ -98,12 +98,12 @@ export default function Header({ user, onLogout, activeSemester, currentMonth, o
           mobile browser's address bar can never overlap the "Edit Academic Period" button. */}
       <div className="bg-white/95 backdrop-blur border-b border-slate-200">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-20">
+        <div className="flex items-center justify-between gap-2 h-20">
 
           {/* Left Brand: AU Logo, AUCE(A), KnowUrAttendance, CSE Department */}
-          <div className="flex items-center space-x-3.5">
-            <div className="relative group">
-              <div className="w-14 h-14 rounded-xl p-1 bg-white border border-slate-200 shadow-xs flex items-center justify-center overflow-hidden">
+          <div className="flex items-center space-x-3 sm:space-x-3.5 min-w-0">
+            <div className="relative group shrink-0">
+              <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-xl p-1 bg-white border border-slate-200 shadow-xs flex items-center justify-center overflow-hidden">
                 <img
                   src="/au-logo.jpg"
                   alt="Andhra University Logo"
@@ -120,26 +120,26 @@ export default function Header({ user, onLogout, activeSemester, currentMonth, o
               </span>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center space-x-2">
-                <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center gap-1.5">
+                <h1 className="text-base min-[380px]:text-lg sm:text-2xl font-black text-slate-900 tracking-tight truncate">
                   KnowUrAttendance
                 </h1>
-                <span className="bg-blue-50 text-blue-700 text-xs font-semibold px-2 py-0.5 rounded-full border border-blue-200">
+                <span className="hidden sm:inline bg-blue-50 text-blue-700 text-xs font-semibold px-2 py-0.5 rounded-full border border-blue-200">
                   CSE Dept
                 </span>
               </div>
-              <p className="text-xs text-slate-500 font-medium truncate max-w-xs sm:max-w-md">
+              <p className="text-xs text-slate-500 font-medium truncate sm:max-w-md">
                 Andhra University College of Engineering (A) • Computer Science & Engineering
               </p>
             </div>
           </div>
 
           {/* Right Controls: User Info, Logout */}
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {/* User Profile Badge */}
             {user && (
-              <div className="flex items-center space-x-2 bg-slate-100/80 px-3 py-1.5 rounded-lg border border-slate-200">
+              <div className="flex items-center space-x-2 bg-slate-100/80 px-1.5 sm:px-3 py-1.5 rounded-lg border border-slate-200">
                 <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold ${
                   ['cr','main_lr','batch_cr','batch_lr'].includes(user.role) ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
                 }`}>
