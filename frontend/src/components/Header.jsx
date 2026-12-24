@@ -102,23 +102,7 @@ export default function Header({ user, onLogout, activeSemester, currentMonth, o
 
           {/* Left Brand: AU Logo, AUCE(A), KnowUrAttendance, CSE Department */}
           <div className="flex items-center space-x-3 sm:space-x-3.5 min-w-0">
-            <div className="relative group shrink-0">
-              <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-xl p-1 bg-white border border-slate-200 shadow-xs flex items-center justify-center overflow-hidden">
-                <img
-                  src="/au-logo.jpg"
-                  alt="Andhra University Logo"
-                  className="w-full h-full object-contain"
-                  onError={(e) => {
-                    // Fallback to stylized AU crest if file path issue
-                    e.target.onerror = null;
-                    e.target.src = "https://upload.wikimedia.org/wikipedia/en/thumb/0/05/Andhra_University_logo.png/220px-Andhra_University_logo.png";
-                  }}
-                />
-              </div>
-              <span className="absolute -bottom-1 -right-1 bg-amber-600 text-white text-[9px] font-black px-1.5 py-0.5 rounded shadow-xs tracking-wider">
-                AUCE(A)
-              </span>
-            </div>
+            <img src="/logo.png" alt="KnowUrAttendance logo" className="w-11 h-11 sm:w-14 sm:h-14 shrink-0 object-contain" />
 
             <div className="min-w-0">
               <div className="flex items-center space-x-2">
@@ -226,20 +210,22 @@ export default function Header({ user, onLogout, activeSemester, currentMonth, o
           </div>
 
           {/* Right: persistent academic month selector */}
-          <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs shrink-0 w-full sm:w-auto">
-            <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
-            <span className="text-[11px] font-bold text-slate-500 shrink-0">Active Month:</span>
-            <select
-              value={currentMonth || activeSemester?.active_month || "2026-09"}
-              onChange={(e) => onMonthChange && onMonthChange(e.target.value)}
-              className="flex-1 sm:flex-initial bg-transparent border-0 text-xs font-black text-slate-800 focus:ring-0 cursor-pointer p-0 min-w-0"
-              title="Persistent Academic Month"
-            >
-              {months.map(m => (
-                <option key={m.value} value={m.value}>{m.label}</option>
-              ))}
-            </select>
-          </div>
+          {user && (
+            <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs shrink-0 w-full sm:w-auto">
+              <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
+              <span className="text-[11px] font-bold text-slate-500 shrink-0">Active Month:</span>
+              <select
+                value={currentMonth || activeSemester?.active_month || "2026-09"}
+                onChange={(e) => onMonthChange && onMonthChange(e.target.value)}
+                className="flex-1 sm:flex-initial bg-transparent border-0 text-xs font-black text-slate-800 focus:ring-0 cursor-pointer p-0 min-w-0"
+                title="Persistent Academic Month"
+              >
+                {months.map(m => (
+                  <option key={m.value} value={m.value}>{m.label}</option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       </div>
 

@@ -286,6 +286,10 @@ export default function App() {
           <p className="text-slate-400 text-[11px]">
             Andhra University College of Engineering (Autonomous), Visakhapatnam, Andhra Pradesh
           </p>
+          <p className="!mt-3 text-amber-800 font-semibold">
+            Unofficial portal: this is not an official attendance portal made by the CSE Department.
+            The Class CR is responsible for everything in this portal.
+          </p>
           {buildId && <p className="text-slate-300 text-[10px] font-mono">build {buildId}</p>}
         </div>
       </footer>
