@@ -32,6 +32,13 @@ change the CR credentials.
 
 The application now loads `backend/.env` explicitly before database/auth initialization, while existing environment variables always take precedence.
 
+## Sending email
+
+Set `SMTP_EMAIL` (the From address) and `BREVO_API_KEY` to send through Brevo over HTTPS.
+The address must be a verified sender in Brevo. Use this on hosts that block SMTP, such as
+Railway's Free, Trial and Hobby plans. Without the key, the app sends over SMTP with
+`SMTP_APP_PASSWORD`.
+
 ## Attendance/email integrity fixes in this build
 
 - **Cumulative email cutoff:** selecting September now calculates cumulative attendance from the semester start through September. October includes October only when the cutoff is October. The selected month is no longer ignored.

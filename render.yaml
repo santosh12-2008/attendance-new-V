@@ -40,6 +40,8 @@ services:
       # "Email Alerts Setup" section for how to generate a Gmail App Password.
       - key: SMTP_EMAIL
         sync: false
+      - key: BREVO_API_KEY
+        sync: false
       - key: SMTP_APP_PASSWORD
         sync: false
       # Fallback "From" name only - in normal use the mail shows whichever CR/LR actually
