@@ -178,7 +178,7 @@ export default function SendAttendanceAlertsModal({ isOpen, onClose, token, curr
               <div className="text-xs text-amber-900 leading-relaxed">
                 <p className="font-black mb-1">Email sending isn't configured on the server.</p>
                 <p>Set <code className="bg-amber-100 px-1 rounded font-mono">SMTP_EMAIL</code> and{' '}
-                  <code className="bg-amber-100 px-1 rounded font-mono">SMTP_APP_PASSWORD</code> in the
+                  <code className="bg-amber-100 px-1 rounded font-mono">BREVO_API_KEY</code> in the
                   environment. You can still preview recipients below.</p>
               </div>
             </div>

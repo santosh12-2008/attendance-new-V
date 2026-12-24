@@ -10,6 +10,9 @@ All credentials come from environment variables. Nothing is hardcoded.
 
 Required:
     SMTP_EMAIL          - address the mail is sent FROM
+    and one of:
+    BREVO_API_KEY       - send through Brevo's HTTPS API (use where SMTP is blocked).
+                          SMTP_EMAIL must be a verified sender in Brevo.
     SMTP_APP_PASSWORD   - Gmail App Password (16 chars, not the account password)
 
 Optional:
@@ -39,11 +42,14 @@ deliberately NOT styled like an official letterhead (no reference numbers, no cr
 formal address block) and the footer says outright that it isn't one - see CHANGES.md.
 """
 
+import json
 import math
 import os
 import re
 import smtplib
 import ssl
+import urllib.error
+import urllib.request
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -67,12 +73,14 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
 SMTP_EMAIL = ""
 SMTP_APP_PASSWORD = ""
+BREVO_API_KEY = ""
+BREVO_URL = "https://api.brevo.com/v3/smtp/email"
 SMTP_SENDER_NAME = "Class Representative"
 SMTP_REPLY_TO = ""
 
 def reload_smtp_config() -> None:
     """Reload SMTP settings from the project's backend/.env at request time."""
-    global SMTP_HOST, SMTP_PORT, SMTP_EMAIL, SMTP_APP_PASSWORD, SMTP_SENDER_NAME, SMTP_REPLY_TO
+    global SMTP_HOST, SMTP_PORT, SMTP_EMAIL, SMTP_APP_PASSWORD, SMTP_SENDER_NAME, SMTP_REPLY_TO, BREVO_API_KEY
     load_dotenv(ROOT_ENV_FILE, override=False)
     load_dotenv(ENV_FILE, override=True)
     SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
@@ -86,6 +94,7 @@ def reload_smtp_config() -> None:
     SMTP_APP_PASSWORD = re.sub(r"\s+", "", os.environ.get("SMTP_APP_PASSWORD", "").strip().strip('\"\''))
     SMTP_SENDER_NAME = os.environ.get("SMTP_SENDER_NAME", "Class Representative").strip()
     SMTP_REPLY_TO = os.environ.get("SMTP_REPLY_TO", "").strip() or SMTP_EMAIL
+    BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip().strip('\"\'')
 
 reload_smtp_config()
 SMTP_SENDER_NAME = os.environ.get("SMTP_SENDER_NAME", "Class Representative").strip()
@@ -116,9 +125,9 @@ REPORT_CUMULATIVE = "CUMULATIVE"
 
 
 def is_configured() -> bool:
-    """True only when both SMTP credentials are present in backend/.env."""
+    """True when there is a sender address and a way to send (Brevo key or SMTP password)."""
     reload_smtp_config()
-    return bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
+    return bool(SMTP_EMAIL and (BREVO_API_KEY or SMTP_APP_PASSWORD))
 
 
 def smtp_sender_address() -> str:
@@ -466,6 +475,41 @@ def build_low_attendance_email_html(
 # Transport
 # --------------------------------------------------------------------------- #
 
+def _send_via_brevo(to_email: str, subject: str, html_body: str, plain_body: str) -> Tuple[bool, str]:
+    """Send one message through Brevo's HTTPS API."""
+    payload = {
+        "sender": {"name": EMAIL_SENDER_LABEL, "email": SMTP_EMAIL},
+        "to": [{"email": to_email}],
+        "replyTo": {"email": SMTP_REPLY_TO},
+        "subject": subject,
+        "htmlContent": html_body,
+        "textContent": plain_body,
+    }
+    request = urllib.request.Request(
+        BREVO_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "api-key": BREVO_API_KEY,
+            "content-type": "application/json",
+            "accept": "application/json",
+            "user-agent": "KnowUrAttendance",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30):
+            return True, ""
+    except urllib.error.HTTPError as e:
+        try:
+            reason = json.loads(e.read().decode("utf-8")).get("message", "")
+        except Exception:
+            reason = ""
+        error = f"Brevo rejected the email (HTTP {e.code}). {reason}".strip()
+    except Exception as e:
+        error = f"Could not reach Brevo: {e}"
+    print(f"[email] {error}", flush=True)
+    return False, error
+
 class SmtpSession:
     """
     One TCP/TLS connection reused for an entire batch.
@@ -479,6 +523,7 @@ class SmtpSession:
     def __init__(self):
         self.server = None
         self.error = ""
+        self.use_brevo = False
 
     def _connect(self) -> bool:
         """Open + authenticate one connection. Sets self.error and returns False on failure."""
@@ -503,12 +548,16 @@ class SmtpSession:
         except Exception as e:
             self.server = None
             self.error = f"Could not connect to the mail server: {e}"
+        print(f"[email] {self.error}", flush=True)
         return False
 
     def __enter__(self):
         reload_smtp_config()
         if not is_configured():
-            self.error = "SMTP is not configured on the server (SMTP_EMAIL / SMTP_APP_PASSWORD missing)."
+            self.error = "Email is not configured on the server (SMTP_EMAIL plus BREVO_API_KEY or SMTP_APP_PASSWORD)."
+            return self
+        if BREVO_API_KEY:
+            self.use_brevo = True  # one HTTPS request per message, nothing to open
             return self
         self._connect()
         return self
@@ -524,7 +573,7 @@ class SmtpSession:
 
     @property
     def ready(self) -> bool:
-        return self.server is not None
+        return self.use_brevo or self.server is not None
 
     def send(self, to_email: str, subject: str, html_body: str, plain_body: str,
               sender_name: Optional[str] = None) -> Tuple[bool, str]:
@@ -532,6 +581,8 @@ class SmtpSession:
             return False, self.error or "Mail session is not open."
         if not to_email or "@" not in to_email:
             return False, "Invalid or missing recipient email address."
+        if self.use_brevo:
+            return _send_via_brevo(to_email, subject, html_body, plain_body)
 
         # Keep the student-facing sender label stable. The individual CR/LR name is not
         # exposed in the message because the email is a class-level attendance update.

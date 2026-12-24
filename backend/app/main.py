@@ -4185,7 +4185,7 @@ def send_low_attendance_emails(
     if not email_service.is_configured():
         raise HTTPException(
             status_code=503,
-            detail="Email sending is not configured on the server yet. Set SMTP_EMAIL and SMTP_APP_PASSWORD environment variables (see README)."
+            detail="Email sending is not configured on the server yet. Set SMTP_EMAIL and BREVO_API_KEY (or SMTP_APP_PASSWORD) environment variables (see README)."
         )
 
     threshold = req.threshold or 75.0
@@ -4318,15 +4318,18 @@ def email_diagnostics(user: dict = Depends(get_current_user)):
     configured = email_service.is_configured()
     return {
         "configured": configured,
+        "provider": "brevo" if email_service.BREVO_API_KEY else "smtp",
         "smtp_host": email_service.SMTP_HOST,
         "smtp_port": email_service.SMTP_PORT,
         "sender": email_service.SMTP_EMAIL,
         "app_password_loaded": bool(email_service.SMTP_APP_PASSWORD),
         "env_file": str(email_service.ENV_FILE),
         "message": (
+            "Brevo API key is loaded. SMTP_EMAIL must be a verified sender in Brevo."
+            if configured and email_service.BREVO_API_KEY else
             "Credentials are loaded. If Gmail returns authentication failed, Google is rejecting the App Password."
             if configured else
-            "SMTP credentials are missing from backend/.env."
+            "Email credentials are missing from the environment."
         ),
     }
 
@@ -4390,7 +4393,7 @@ def email_send(
         raise HTTPException(
             status_code=503,
             detail="Email sending is not configured on the server. Set SMTP_EMAIL and "
-                   "SMTP_APP_PASSWORD in the environment (see README).",
+                   "BREVO_API_KEY (or SMTP_APP_PASSWORD) in the environment (see README).",
         )
 
     report_type = (req.report_type or "MONTHLY").upper()
