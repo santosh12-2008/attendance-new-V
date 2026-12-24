@@ -269,7 +269,7 @@ export default function CrDashboard({ user, token, currentMonth, activeSemester 
       )}
 
       {/* 2. TABBED NAVIGATION BAR */}
-      <div className="flex items-center space-x-2 border-b border-slate-200 pb-2 overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
         <button
           onClick={() => setActiveTab('mark')}
           className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs font-bold transition shrink-0 cursor-pointer ${
