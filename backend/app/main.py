@@ -248,6 +248,40 @@ def time_to_minutes(value):
             continue
     return 24 * 60
 
+def _preserve_slot_history(cursor, slot_id: int):
+    """Call before a weekly slot is changed or deleted.
+
+    Past attendance must keep describing the class that was actually held, so copy the
+    period's times onto its sessions and unlink them from the (soon different) slot.
+    """
+    slot = cursor.execute("SELECT start_time, end_time FROM timetable_slots WHERE id = ?", (slot_id,)).fetchone()
+    if not slot:
+        return
+    cursor.execute("""
+        UPDATE attendance_sessions
+        SET start_time = COALESCE(NULLIF(start_time, ''), ?),
+            end_time = COALESCE(NULLIF(end_time, ''), ?),
+            slot_id = NULL
+        WHERE slot_id = ?
+    """, (slot["start_time"], slot["end_time"], slot_id))
+
+
+def _audit_removed_records(cursor, session_id: int, user_name: str, user_id, role: str, new_status: str):
+    """Write one audit row per record before attendance is wiped by a cancel/holiday."""
+    cursor.execute("""
+        INSERT INTO attendance_audit_logs
+        (session_id, student_id, student_reg_no, student_name, date, subject_name, slot_type,
+         changed_by, changed_by_label, changed_by_user_id, changed_by_role, previous_status, new_status)
+        SELECT a.id, st.id, st.reg_no, st.name, a.date, sub.code || ' - ' || sub.name, a.slot_type,
+               ?, ?, ?, ?, r.status, ?
+        FROM attendance_records r
+        JOIN attendance_sessions a ON a.id = r.session_id
+        JOIN subjects sub ON sub.id = a.subject_id
+        JOIN students st ON st.id = r.student_id
+        WHERE a.id = ?
+    """, (user_name, _actor_label(role), user_id, role, new_status, session_id))
+
+
 app = FastAPI(title="KnowUrAttendance - AUCE(A) CSE", version="1.0.0")
 
 # CORS middleware
@@ -1061,6 +1095,8 @@ def delete_semester(sem_id: int, req: SemesterDeleteRequest, user: dict = Depend
                 raise HTTPException(status_code=400, detail="Activate another semester before deleting the active semester.")
             cursor.execute("UPDATE semesters SET is_active = 0")
             cursor.execute("UPDATE semesters SET is_active = 1 WHERE id = ?", (replacement["id"],))
+            # Move CR/LR roles first, or deleting the old student rows removes them.
+            _rebind_active_crlr_assignments(conn, replacement["id"])
 
         # Some historical/audit tables intentionally do not carry a semester_id FK.
         # Remove their rows explicitly so deleting a semester cannot leave ghost audit
@@ -1136,6 +1172,8 @@ def reset_database(user: dict = Depends(require_cr_or_admin)):
 @app.post("/api/setup/load-template")
 def load_template(user: dict = Depends(require_main_staff)):
     with get_db() as conn:
+        if conn.execute("SELECT 1 FROM attendance_records LIMIT 1").fetchone():
+            raise HTTPException(status_code=409, detail="Attendance already exists. Loading the template would erase it; create a new semester instead.")
         res = load_au_cse_template(conn)
         return {"status": "success", "data": res}
 
@@ -1314,17 +1352,27 @@ def full_academic_setup(payload: SetupWizardPayload, user: dict = Depends(requir
         #    replacing the timetable never deletes attendance history.
         slots_count = 0
         if payload.timetable:
-            cursor.execute("DELETE FROM timetable_slots WHERE semester_id = ?", (semester_id,))
+            existing_slots = {}
+            for r in cursor.execute("SELECT * FROM timetable_slots WHERE semester_id = ?", (semester_id,)).fetchall():
+                existing_slots.setdefault((r["day_of_week"], r["start_time"], r["subject_id"], r["slot_type"], r["batch"]), []).append(r["id"])
             for slot in payload.timetable:
                 code = (slot.subject_code or "").strip().upper()
                 sub_id = subject_id_map.get(code) or slot.subject_id
                 if not sub_id:
                     continue
-                cursor.execute("""
-                    INSERT INTO timetable_slots (semester_id, day_of_week, start_time, end_time, subject_id, slot_type, batch)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (semester_id, slot.day_of_week.strip(), slot.start_time.strip(), slot.end_time.strip(), sub_id, slot.slot_type.strip(), slot.batch.strip()))
+                key = (slot.day_of_week.strip(), slot.start_time.strip(), sub_id, slot.slot_type.strip(), slot.batch.strip())
+                if existing_slots.get(key):
+                    cursor.execute("UPDATE timetable_slots SET end_time = ? WHERE id = ?", (slot.end_time.strip(), existing_slots[key].pop()))
+                else:
+                    cursor.execute("""
+                        INSERT INTO timetable_slots (semester_id, day_of_week, start_time, end_time, subject_id, slot_type, batch)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (semester_id, key[0], key[1], slot.end_time.strip(), sub_id, key[3], key[4]))
                 slots_count += 1
+            for leftover in existing_slots.values():
+                for old_id in leftover:
+                    _preserve_slot_history(cursor, old_id)
+                    cursor.execute("DELETE FROM timetable_slots WHERE id = ?", (old_id,))
 
         # 5. Students - upsert by reg_no (never delete here). Passwords are never touched.
         #    Each row is validated on its own so one bad row doesn't sink the whole batch.
@@ -1365,11 +1413,12 @@ def full_academic_setup(payload: SetupWizardPayload, user: dict = Depends(requir
                 ON CONFLICT(reg_no, semester_id) DO UPDATE SET
                     name = excluded.name,
                     batch = excluded.batch,
-                    mobile = excluded.mobile,
-                    email = excluded.email,
+                    mobile = COALESCE(NULLIF(excluded.mobile, ''), students.mobile),
+                    email = COALESCE(NULLIF(excluded.email, ''), students.email),
                     category = excluded.category,
-                    admission_no = excluded.admission_no,
-                    joining_date = excluded.joining_date,
+                    admission_no = COALESCE(NULLIF(excluded.admission_no, ''), students.admission_no),
+                    joining_date = CASE WHEN excluded.joining_date IS NULL THEN NULL
+                                        ELSE COALESCE(students.joining_date, excluded.joining_date) END,
                     semester_id = excluded.semester_id
             """, (reg_no, name, batch, mobile, email, category, admission_no, joining_date, semester_id))
             inserted_students += 1
@@ -1430,6 +1479,13 @@ def add_subject(req: SubjectCreate, user: dict = Depends(require_main_staff)):
 def delete_subject(subject_id: int, user: dict = Depends(require_main_staff)):
     with get_db() as conn:
         cursor = conn.cursor()
+        used = cursor.execute("""
+            SELECT COUNT(DISTINCT a.id) AS c FROM attendance_sessions a
+            JOIN attendance_records r ON r.session_id = a.id
+            WHERE a.subject_id = ?
+        """, (subject_id,)).fetchone()["c"]
+        if used:
+            raise HTTPException(status_code=409, detail=f"This subject has attendance for {used} class(es) and cannot be deleted. Remove its timetable periods instead.")
         cursor.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
         return {"status": "success"}
 
@@ -1530,6 +1586,7 @@ def add_timetable_slot(req: TimetableSlotCreate, user: dict = Depends(require_ma
 def delete_timetable_slot(slot_id: int, user: dict = Depends(require_main_staff)):
     with get_db() as conn:
         cursor = conn.cursor()
+        _preserve_slot_history(cursor, slot_id)
         cursor.execute("DELETE FROM timetable_slots WHERE id = ?", (slot_id,))
         return {"status": "success"}
 
@@ -1583,6 +1640,9 @@ def update_timetable_slot(slot_id: int, req: TimetableSlotUpdate, user: dict = D
             params.append(new_batch)
 
         if updates:
+            identity = (new_day, new_start, new_subject, new_type, new_batch)
+            if identity != tuple(current[k] for k in ("day_of_week", "start_time", "subject_id", "slot_type", "batch")):
+                _preserve_slot_history(cursor, slot_id)
             params.append(slot_id)
             cursor.execute(f"UPDATE timetable_slots SET {', '.join(updates)} WHERE id = ?", params)
         return {"status": "success"}
@@ -1683,7 +1743,7 @@ def add_student(req: StudentCreate, user: dict = Depends(require_main_staff)):
 def update_student(student_id: int, req: StudentUpdate, user: dict = Depends(require_main_staff)):
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, reg_no, semester_id FROM students WHERE id = ?", (student_id,))
+        cursor.execute("SELECT id, reg_no, semester_id, joining_date FROM students WHERE id = ?", (student_id,))
         current = cursor.fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Student not found")
@@ -1718,7 +1778,7 @@ def update_student(student_id: int, req: StudentUpdate, user: dict = Depends(req
                     raise HTTPException(status_code=400, detail="Invalid joining date format, expected YYYY-MM-DD")
                 updates.append("joining_date = ?")
                 params.append(date_val)
-            elif not current.get("joining_date"):
+            elif not current["joining_date"]:
                 cursor.execute("SELECT lateral_joining_date FROM semesters WHERE id = ?", (current["semester_id"],))
                 sem_date = cursor.fetchone()
                 lateral_date = (sem_date["lateral_joining_date"] if sem_date and sem_date["lateral_joining_date"] else DEFAULT_LATERAL_JOINING_DATE)
@@ -1749,7 +1809,7 @@ def drop_student(student_id: int, req: Optional[StudentDropRequest] = None, user
         reason = "Left / Dropped from College"
         if req:
             reason = (req.dropped_reason or req.reason or "Left / Dropped from College").strip()
-        drop_date = datetime.now().strftime("%Y-%m-%d")
+        drop_date = now_ist().strftime("%Y-%m-%d")
         if req and (req.dropped_date or req.date):
             drop_date = (req.dropped_date or req.date).strip()
         cursor.execute("""
@@ -1826,6 +1886,17 @@ def bulk_import_students(req: BulkStudentImportRequest, user: dict = Depends(req
             clean_email = s.email.strip() if s.email else f"{clean_reg}@andhrauniversity.edu.in"
             clean_adm = s.admission_no.strip() if s.admission_no else f"AUCE-CSE-2024-{clean_reg[-4:]}"
             clean_jdate = lateral_date if clean_cat == "Lateral Entry" else None
+
+            previous = cursor.execute(
+                "SELECT email, mobile, admission_no, joining_date FROM students WHERE reg_no = ? AND semester_id = ?",
+                (clean_reg, sem_id)
+            ).fetchone()
+            if previous:
+                clean_email = (s.email or "").strip() or previous["email"]
+                clean_mobile = clean_mobile or previous["mobile"]
+                clean_adm = (s.admission_no or "").strip() or previous["admission_no"]
+                if clean_jdate:
+                    clean_jdate = previous["joining_date"] or clean_jdate
 
             cursor.execute("""
                 INSERT INTO students (reg_no, name, batch, mobile, email, category, admission_no, joining_date, semester_id)
@@ -2054,9 +2125,11 @@ def smart_import_students(req: SmartImportRequest, user: dict = Depends(get_curr
                     cursor.execute("""
                         UPDATE students
                         SET name = ?, batch = ?, mobile = COALESCE(NULLIF(?, ''), mobile),
-                            email = ?, category = ?, joining_date = COALESCE(?, joining_date)
+                            email = CASE WHEN ? = reg_no || '@andhrauniversity.edu.in'
+                                         THEN COALESCE(NULLIF(email, ''), ?) ELSE ? END,
+                            category = ?, joining_date = COALESCE(joining_date, ?)
                         WHERE id = ?
-                    """, (p["name"], p["batch"], p["mobile"], p["email"], p["category"], p["joining_date"], existing["id"]))
+                    """, (p["name"], p["batch"], p["mobile"], p["email"], p["email"], p["email"], p["category"], p["joining_date"], existing["id"]))
                     updated_count += 1
                 else:
                     skipped_count += 1
@@ -2288,6 +2361,8 @@ def restore_json_backup(payload: dict, user: dict = Depends(get_current_user)):
                 "student_forms", "students", "batch_ranges", "timetable_slots",
                 "subjects", "holidays", "admin_accounts", "semesters"
             ]
+            # Anything in the backup but not listed above must be cleared too.
+            delete_order = [t for t in requested if t not in delete_order] + delete_order
             for table in delete_order:
                 if table in allowed and table in requested:
                     cursor.execute(f'DELETE FROM "{table.replace(chr(34), chr(34)*2)}"')
@@ -2539,6 +2614,35 @@ def get_slots_for_date(date: str, user: dict = Depends(require_staff)):
                 "session_info": sess,
             }
 
+        def overlaps(a, b):
+            if (a.get("batch") or "All").strip() != (b.get("batch") or "All").strip():
+                return False
+            a_start, b_start = time_to_minutes(a.get("start_time")), time_to_minutes(b.get("start_time"))
+            if a_start == b_start:
+                return True
+            return (a_start < time_to_minutes(b.get("end_time") or b.get("start_time"))
+                    and b_start < time_to_minutes(a.get("end_time") or a.get("start_time")))
+
+        # Sessions unlinked from the weekly timetable (because it was edited after they
+        # were recorded) still occupy their period on this date; do not offer it twice.
+        replaced_weekly_ids = set()
+        for x in orphan_sessions:
+            if x.get("start_time"):
+                # Same students, overlapping time: that period already happened, even if
+                # its start time was corrected in the timetable afterwards.
+                match = [w for w in weekly if overlaps(w, x)]
+            else:
+                match = [w for w in weekly if w["subject_id"] == x["subject_id"]
+                         and w["slot_type"] == x["slot_type"]
+                         and (w["batch"] or "All").strip() == (x["batch"] or "All").strip()
+                         and w["id"] not in replaced_weekly_ids
+                         and not any(s.get("slot_id") == w["id"] for s in sessions)]
+                match = match[:1]
+                if match:  # legacy row with no saved time: borrow the period's time
+                    x["start_time"], x["end_time"] = match[0]["start_time"], match[0]["end_time"]
+            if (x.get("total_marked") or 0) > 0 or x.get("is_cancelled"):
+                replaced_weekly_ids.update(w["id"] for w in match)
+
         slots = []
         if override or custom_sessions:
             # A custom-day override replaces the weekly schedule completely, including
@@ -2583,6 +2687,8 @@ def get_slots_for_date(date: str, user: dict = Depends(require_staff)):
                     session_by_slot[sid] = x
 
             for raw in weekly:
+                if raw["id"] in replaced_weekly_ids and raw["id"] not in session_by_slot:
+                    continue
                 slot = dict(raw)
                 slot.update({"is_extra": False, "is_custom_day": False})
                 sess = session_by_slot.get(slot["id"])
@@ -2753,8 +2859,8 @@ def save_custom_day_slots(req: CustomDayTimetableRequest, authorization: Optiona
                     cursor.execute("""
                         UPDATE attendance_sessions
                         SET subject_id=?, slot_type=?, batch=?, month=?, day_of_week=?,
-                            start_time=?, end_time=?, marked_by=?, marked_by_user_id=?, marked_by_role=?, is_cancelled=0,
-                            cancellation_reason=NULL, is_custom_day=1, is_extra=0
+                            start_time=?, end_time=?, marked_by=?, marked_by_user_id=?, marked_by_role=?,
+                            is_custom_day=1, is_extra=0
                         WHERE id=?
                     """, (item["subject_id"], item["slot_type"], item["batch"], req.date[:7], day_name,
                           item["start_time"], item["end_time"], marked_by_name, marked_by_user_id, marked_by_role, match["id"]))
@@ -2769,7 +2875,7 @@ def save_custom_day_slots(req: CustomDayTimetableRequest, authorization: Optiona
                 cursor.execute("""
                     UPDATE attendance_sessions
                     SET start_time=?, end_time=?, marked_by=?, marked_by_user_id=?, marked_by_role=?, is_custom_day=1,
-                        is_extra=0, is_cancelled=0, cancellation_reason=NULL
+                        is_extra=0
                     WHERE id=?
                 """, (item["start_time"], item["end_time"], marked_by_name, marked_by_user_id, marked_by_role, sid))
                 ids.append(sid)
@@ -2837,6 +2943,12 @@ def add_extra_class(req: ExtraClassCreate, authorization: Optional[str] = Header
         if req.slot_type == "Theory" and batch != "All":
             raise HTTPException(status_code=400, detail="Extra Theory classes must target All students.")
         cursor.execute("""
+            SELECT id FROM attendance_sessions
+            WHERE is_extra = 1 AND date = ? AND subject_id = ? AND batch = ? AND start_time = ?
+        """, (req.date, req.subject_id, batch, req.start_time.strip()))
+        if cursor.fetchone():
+            raise HTTPException(status_code=409, detail="This extra class is already scheduled on this date.")
+        cursor.execute("""
             INSERT INTO attendance_sessions (
                 slot_id, subject_id, date, day_of_week, slot_type, batch, month,
                 marked_by, marked_by_user_id, marked_by_role, is_cancelled, cancellation_reason, is_extra, start_time, end_time
@@ -2868,6 +2980,13 @@ def get_eligible_students(batch: str = "All", user: dict = Depends(require_staff
 
         if is_batch_staff(user):
             batch = user.get("assigned_batch")
+
+        # Read this BEFORE the roster query: running another statement on the same
+        # cursor discards the previous result, which left the roster always empty.
+        cursor.execute("SELECT lateral_joining_date FROM semesters WHERE id = ?", (sem["id"],))
+        sem_join = cursor.fetchone()
+        default_lateral_date = (sem_join["lateral_joining_date"] if sem_join else None) or DEFAULT_LATERAL_JOINING_DATE
+
         if batch != "All":
             cursor.execute("""
                 SELECT id, reg_no, name, batch, mobile, email, category, admission_no, joining_date
@@ -2886,33 +3005,13 @@ def get_eligible_students(batch: str = "All", user: dict = Depends(require_staff
                 ORDER BY reg_no ASC
             """, (sem["id"],))
 
-        # Get the default lateral joining date for this semester
-        cursor.execute("SELECT lateral_joining_date FROM semesters WHERE id = ?", (sem["id"],))
-        sem_join = cursor.fetchone()
-        default_lateral_date = sem_join["lateral_joining_date"] if sem_join and sem_join["lateral_joining_date"] else None
-
         result = []
         for r in cursor.fetchall():
             d = dict(r)
-            # Filter lateral entry students: only include if attendance date >= joining date
-            # Since this is a general endpoint, we check if the student is lateral entry
-            # and if they have a joining date set
-            is_lateral = d.get("category") == "Lateral Entry"
-            has_joining_date = bool(d.get("joining_date"))
-            if is_lateral:
-                # For lateral entry students, check if they have an individual joining date
-                individual_date = d.get("joining_date")
-                if individual_date:
-                    # Student has individual date - include them (the mark_attendance
-                    # function will do the actual date filtering at mark time)
-                    pass
-                elif default_lateral_date:
-                    # No individual date, use semester default - include them
-                    pass
-                else:
-                    # No joining date set at all - skip this student
-                    continue
-            # Non-lateral students always included
+            # Lateral students stay on the list; the sheet and the save endpoint use
+            # this date to lock them for classes held before they joined.
+            if d.get("category") == "Lateral Entry" and not d.get("joining_date"):
+                d["joining_date"] = default_lateral_date
             d["reg_no_last3"] = d["reg_no"][-3:] if len(d["reg_no"]) >= 3 else d["reg_no"]
             result.append(d)
         return result
@@ -3011,13 +3110,15 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
 
             # Find the unique attendance session for this timetable slot/date.
             cursor.execute("""
-                SELECT id
+                SELECT id, is_cancelled
                 FROM attendance_sessions
                 WHERE slot_id = ? AND date = ?
                 ORDER BY id DESC
                 LIMIT 1
             """, (req.slot_id, req.date))
             existing = cursor.fetchone()
+            if existing and existing["is_cancelled"]:
+                raise HTTPException(status_code=409, detail="This class is cancelled. Undo the cancellation before marking it.")
 
             if existing:
                 session_id = existing["id"]
@@ -3050,30 +3151,30 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                     marked_by_name, marked_by_user_id, marked_by_role, expected_batch, slot["subject_id"], slot["slot_type"],
                     expected_day, req.date[:7], session_id
                 ))
-                cursor.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
             else:
                 cursor.execute("""
                     INSERT INTO attendance_sessions
-                    (slot_id, subject_id, date, day_of_week, slot_type, batch, month, marked_by, marked_by_user_id, marked_by_role, is_cancelled, cancellation_reason, is_extra)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0)
+                    (slot_id, subject_id, date, day_of_week, slot_type, batch, month, marked_by, marked_by_user_id, marked_by_role, is_cancelled, cancellation_reason, is_extra, start_time, end_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
                 """, (
                     req.slot_id, slot["subject_id"], req.date, expected_day,
                     slot["slot_type"], expected_batch, req.date[:7], marked_by_name,
-                    marked_by_user_id, marked_by_role
+                    marked_by_user_id, marked_by_role, slot["start_time"], slot["end_time"]
                 ))
                 session_id = cursor.lastrowid
 
         elif req.session_id is not None:
-            if is_batch_staff(user):
-                raise HTTPException(status_code=403, detail="Batch CR/LR can mark only scheduled Lab attendance for their assigned batch.")
+            # Batch CR/LR were already limited to Lab + their own batch above, and the
+            # stored session must match both (checked below), so custom-day labs work.
             # Custom-day and extra classes already exist as attendance_sessions.
             # Reuse that exact session instead of creating a second anonymous
             # "extra" session. This keeps the schedule and attendance record tied
             # to the class the CR actually selected.
             cursor.execute("""
-                SELECT * FROM attendance_sessions
-                WHERE id = ? AND date = ? AND subject_id = ?
-            """, (req.session_id, req.date, req.subject_id))
+                SELECT a.* FROM attendance_sessions a
+                JOIN subjects sub ON sub.id = a.subject_id
+                WHERE a.id = ? AND a.date = ? AND a.subject_id = ? AND sub.semester_id = ?
+            """, (req.session_id, req.date, req.subject_id, semester_id))
             existing_session = cursor.fetchone()
             if not existing_session:
                 raise HTTPException(status_code=400, detail="Invalid custom/extra attendance session for this date.")
@@ -3099,7 +3200,6 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                     day_of_week = ?, month = ?
                 WHERE id = ?
             """, (marked_by_name, marked_by_user_id, marked_by_role, expected_day, req.date[:7], session_id))
-            cursor.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
 
         else:
             if is_batch_staff(user):
@@ -3144,7 +3244,6 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                         day_of_week = ?, month = ?
                     WHERE id = ?
                 """, (marked_by_name, marked_by_user_id, marked_by_role, expected_day, req.date[:7], session_id))
-                cursor.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
             else:
                 cursor.execute("""
                     INSERT INTO attendance_sessions
@@ -3185,6 +3284,9 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                 continue
             valid_students.append(student)
 
+        if not valid_students:
+            raise HTTPException(status_code=400, detail="There are no eligible students for this class. Add students (and their batches) in Student Roster first.")
+
         valid_ids = {s["id"] for s in valid_students}
         absent_set = set(req.absent_student_ids)
         invalid_absent_ids = absent_set - valid_ids
@@ -3194,6 +3296,12 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                 detail="One or more absent students are not eligible for this exact semester/batch."
             )
 
+        # Replace only the records of students on this roster. Records of students who
+        # were later dropped or moved to another batch are real history and are kept.
+        cursor.executemany(
+            "DELETE FROM attendance_records WHERE session_id = ? AND student_id = ?",
+            [(session_id, s["id"]) for s in eligible_students]
+        )
         records_to_insert = [
             (session_id, s["id"], "Absent" if s["id"] in absent_set else "Present")
             for s in valid_students
@@ -3239,14 +3347,14 @@ def mark_attendance(req: AttendanceMarkRequest, authorization: Optional[str] = H
                 s_id = s["id"]
                 new_st = "Absent" if s_id in absent_set else "Present"
                 old_st = old_records.get(s_id)
-                if old_st and old_st != new_st:
+                if old_st != new_st:
                     cursor.execute("SELECT reg_no, name FROM students WHERE id = ?", (s_id,))
                     s_detail = cursor.fetchone()
                     if s_detail:
                         audit_entries.append((
                             session_id, s_id, s_detail["reg_no"], s_detail["name"],
                             req.date, sub_title, req.slot_type, marked_by_name, marked_by_label, marked_by_user_id, marked_by_role,
-                            old_st, new_st
+                            old_st or "Not Marked", new_st
                         ))
 
             if audit_entries:
@@ -3531,6 +3639,7 @@ def cancel_slot(req: ClassCancelRequest, authorization: Optional[str] = Header(N
                 SET is_cancelled = 1, cancellation_reason = ?, marked_by = ?, marked_by_user_id = ?, marked_by_role = ?
                 WHERE id = ?
             """, (reason, marked_by_name, marked_by_user_id, marked_by_role, session_id))
+            _audit_removed_records(cursor, session_id, marked_by_name, marked_by_user_id, marked_by_role, "CANCELLED")
             cursor.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
         elif req.slot_id:
             cursor.execute("""
@@ -3545,6 +3654,7 @@ def cancel_slot(req: ClassCancelRequest, authorization: Optional[str] = Header(N
                     SET is_cancelled = 1, cancellation_reason = ?, marked_by = ?, marked_by_user_id = ?, marked_by_role = ?
                     WHERE id = ?
                 """, (reason, marked_by_name, marked_by_user_id, marked_by_role, session_id))
+                _audit_removed_records(cursor, session_id, marked_by_name, marked_by_user_id, marked_by_role, "CANCELLED")
                 cursor.execute("DELETE FROM attendance_records WHERE session_id = ?", (session_id,))
             else:
                 cursor.execute("""
@@ -3552,6 +3662,12 @@ def cancel_slot(req: ClassCancelRequest, authorization: Optional[str] = Header(N
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """, (req.slot_id, req.subject_id, req.date, req.day_of_week, req.slot_type, req.batch, req.month, marked_by_name, marked_by_user_id, marked_by_role, reason))
                 session_id = cursor.lastrowid
+                cursor.execute("""
+                    UPDATE attendance_sessions SET
+                        start_time = (SELECT start_time FROM timetable_slots WHERE id = ?),
+                        end_time = (SELECT end_time FROM timetable_slots WHERE id = ?)
+                    WHERE id = ?
+                """, (req.slot_id, req.slot_id, session_id))
         else:
             cursor.execute("""
                 INSERT INTO attendance_sessions (slot_id, subject_id, date, day_of_week, slot_type, batch, month, marked_by, marked_by_user_id, marked_by_role, is_cancelled, cancellation_reason, is_extra)
@@ -3583,7 +3699,7 @@ def uncancel_slot(req: ClassUncancelRequest, authorization: Optional[str] = Head
             cursor.execute("SELECT * FROM attendance_sessions WHERE id = ?", (req.session_id,))
             sess = cursor.fetchone()
         elif req.slot_id and req.date:
-            cursor.execute("SELECT * FROM attendance_sessions WHERE (slot_id = ? OR id = ?) AND date = ?", (req.slot_id, req.slot_id, req.date))
+            cursor.execute("SELECT * FROM attendance_sessions WHERE slot_id = ? AND date = ?", (req.slot_id, req.date))
             sess = cursor.fetchone()
         elif req.subject_id and req.date:
             cursor.execute("SELECT * FROM attendance_sessions WHERE subject_id = ? AND date = ? ORDER BY id DESC LIMIT 1", (req.subject_id, req.date))
@@ -3595,7 +3711,7 @@ def uncancel_slot(req: ClassUncancelRequest, authorization: Optional[str] = Head
         # Check if attendance records were attached. If none and slot_id is present, delete empty placeholder
         cursor.execute("SELECT COUNT(*) as cnt FROM attendance_records WHERE session_id = ?", (sess["id"],))
         rec_count = cursor.fetchone()["cnt"]
-        if rec_count == 0 and sess["slot_id"] is not None:
+        if rec_count == 0 and sess["slot_id"] is not None and not sess["is_custom_day"] and not sess["is_extra"]:
             cursor.execute("DELETE FROM attendance_sessions WHERE id = ?", (sess["id"],))
         else:
             cursor.execute("""
@@ -3821,6 +3937,13 @@ def add_holiday(req: HolidayCreate, authorization: Optional[str] = Header(None),
                 sem["id"], req.date, req.title.strip(),
                 (req.description or "").strip(), marked_by_name
             ))
+
+            actor = user.get("name") or marked_by_name
+            for row in cursor.execute("""
+                SELECT a.id FROM attendance_sessions a JOIN subjects sub ON sub.id = a.subject_id
+                WHERE a.date = ? AND sub.semester_id = ?
+            """, (req.date, sem["id"])).fetchall():
+                _audit_removed_records(cursor, row["id"], actor, user.get("user_id"), user.get("role"), "HOLIDAY")
 
             # A holiday supersedes every attendance session for that semester/date.
             # Remove records first, then sessions.  This prevents old attendance

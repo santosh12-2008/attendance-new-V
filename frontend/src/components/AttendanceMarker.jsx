@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Calendar, Clock, Check, X, Search, Filter, CheckCircle2,
   AlertCircle, ChevronRight, CheckSquare, Square, Users, Sparkles,
@@ -8,7 +8,7 @@ import {
 import ReviewConfirmModal from './ReviewConfirmModal';
 import { getLocalDateISO } from '../utils/attendance';
 
-export default function AttendanceMarker({ currentMonth, onAttendanceSaved, token }) {
+export default function AttendanceMarker({ onAttendanceSaved, token, isBatchRole = false }) {
   const [selectedDate, setSelectedDate] = useState(() => getLocalDateISO());
 
   const [dateData, setDateData] = useState({ day_name: '', slots: [], is_holiday: false, holiday_info: null });
@@ -20,6 +20,13 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
   const [absentIds, setAbsentIds] = useState(new Set());
   const [loadingStudents, setLoadingStudents] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [slotsError, setSlotsError] = useState('');
+  const [rosterError, setRosterError] = useState('');
+
+  // Only the newest request may update the screen. Without this, a slow response for
+  // a previously clicked class could put its roster/absentees onto the current one.
+  const slotsRequest = useRef(0);
+  const rosterRequest = useRef(0);
 
   // Confirmation modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -55,70 +62,96 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
 
   // 1. Fetch timetable slots whenever selectedDate changes
   useEffect(() => {
+    setSuccessMessage('');
     fetchSlotsForDate(selectedDate);
   }, [selectedDate]);
 
-  const fetchSlotsForDate = async (dateStr) => {
-    setLoadingSlots(true);
+  const clearSheet = () => {
+    rosterRequest.current += 1;
     setSelectedSlot(null);
+    setStudents([]);
+    setAbsentIds(new Set());
+    setRosterError('');
+    setLoadingStudents(false);
+    setIsModalOpen(false);
+  };
+
+  // `keep` re-selects the class that was just saved instead of jumping to the first one.
+  const fetchSlotsForDate = async (dateStr, keep = null) => {
+    const requestId = ++slotsRequest.current;
+    clearSheet();
+    setSlotsError('');
+    setLoadingSlots(true);
     try {
       const res = await fetch(`/api/attendance/slots-for-date?date=${dateStr}`);
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (requestId !== slotsRequest.current) return;
+      if (!res.ok || !Array.isArray(data?.slots)) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : `Server error (${res.status})`);
+      }
       setDateData(data);
-      if (data.is_holiday) {
-        // A holiday is a hard stop. Keep timetable visible for reference,
-        // but never load a roster or open a marking sheet.
-        setSelectedSlot(null);
-        setStudents([]);
-        setAbsentIds(new Set());
-      } else if (data.slots && data.slots.length > 0) {
-        // Auto-select first non-cancelled slot, or first slot
-        const firstActive = data.slots.find(s => !s.is_cancelled) || data.slots[0];
-        handleSelectSlot(firstActive);
-      } else {
-        setSelectedSlot(null);
-        setStudents([]);
-        setAbsentIds(new Set());
+      // A holiday is a hard stop: keep the timetable visible but never open a sheet.
+      if (!data.is_holiday && data.slots.length > 0) {
+        const previous = keep && data.slots.find(s =>
+          (keep.session_id && s.session_id === keep.session_id) || (keep.id != null && s.id === keep.id));
+        handleSelectSlot(previous || data.slots.find(s => !s.is_cancelled) || data.slots[0]);
       }
     } catch (err) {
+      if (requestId !== slotsRequest.current) return;
       console.error('Error fetching slots for date:', err);
+      setDateData({ day_name: '', slots: [], is_holiday: false, holiday_info: null });
+      setSlotsError(err.message || 'Could not reach the server.');
     } finally {
-      setLoadingSlots(false);
+      if (requestId === slotsRequest.current) setLoadingSlots(false);
     }
   };
 
   // 2. Fetch eligible students whenever selectedSlot changes
   const handleSelectSlot = async (slot) => {
+    const requestId = ++rosterRequest.current;
     setSelectedSlot(slot);
+    setStudents([]);
+    setAbsentIds(new Set());
+    setRosterError('');
+    setSearchQuery('');
     setLoadingStudents(true);
-    setSuccessMessage('');
     setIsEditingMarked(!slot.is_marked);
 
     // The timetable slot owns the batch. There is deliberately no client-side
     // "switch lab batch" control. A Lab slot with Batch 2 can only load Batch 2.
     const batchParam = (slot.batch || 'All').trim();
 
-    if (slot.slot_type === 'Lab' && batchParam === 'All') {
-      setStudents([]);
-      setAbsentIds(new Set());
-      setLoadingStudents(false);
-      return;
-    }
-
     try {
-      const res = await fetch(`/api/attendance/eligible-students?batch=${encodeURIComponent(batchParam)}`);
-      const data = await res.json();
-      setStudents(data);
-      if (slot.is_marked && slot.absent_student_ids && slot.absent_student_ids.length > 0) {
-        setAbsentIds(new Set(slot.absent_student_ids));
-      } else {
-        setAbsentIds(new Set());
+      if (slot.slot_type === 'Lab' && batchParam === 'All') {
+        throw new Error('This Lab period has no batch. Set Batch 1, 2 or 3 in the Timetable tab first.');
       }
+      const res = await fetch(`/api/attendance/eligible-students?batch=${encodeURIComponent(batchParam)}`);
+      const data = await res.json().catch(() => null);
+      if (requestId !== rosterRequest.current) return;
+      if (!res.ok || !Array.isArray(data)) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : `Server error (${res.status})`);
+      }
+      setStudents(data);
+      setAbsentIds(recordedAbsentees(slot, data));
     } catch (err) {
+      if (requestId !== rosterRequest.current) return;
       console.error('Error fetching eligible students:', err);
+      setRosterError(err.message || 'Could not reach the server.');
     } finally {
-      setLoadingStudents(false);
+      if (requestId === rosterRequest.current) setLoadingStudents(false);
     }
+  };
+
+  // Ignore recorded absentees who are no longer on the roster (dropped or moved batch);
+  // the server keeps their history, and sending their ids would reject the whole edit.
+  const recordedAbsentees = (slot, roster) => {
+    const onRoster = new Set(roster.map(s => s.id));
+    return new Set((slot.is_marked ? slot.absent_student_ids || [] : []).filter(id => onRoster.has(id)));
+  };
+
+  const cancelEdit = () => {
+    setAbsentIds(recordedAbsentees(selectedSlot, students));
+    setIsEditingMarked(false);
   };
 
 
@@ -143,7 +176,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to restore cancelled class');
       setSuccessMessage('Class cancellation undone! Slot is now restored.');
-      fetchSlotsForDate(selectedDate);
+      fetchSlotsForDate(selectedDate, slot);
       if (onAttendanceSaved) onAttendanceSaved();
     } catch (err) {
       alert(err.message);
@@ -189,7 +222,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
       setSuccessMessage('Class marked as cancelled. It will not penalize student attendance records.');
       setCancelModalSlot(null);
       setCancelReason('');
-      fetchSlotsForDate(selectedDate);
+      fetchSlotsForDate(selectedDate, cancelModalSlot);
       if (onAttendanceSaved) onAttendanceSaved();
     } catch (err) {
       alert(err.message);
@@ -258,6 +291,10 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
       alert('Holiday title is required');
       return;
     }
+    const recorded = (dateData.slots || []).filter(s => s.is_marked).length;
+    if (recorded && !window.confirm(`${recorded} class(es) on ${selectedDate} already have attendance. Declaring a holiday permanently removes it. Continue?`)) {
+      return;
+    }
     setSavingHoliday(true);
     try {
       const res = await fetch('/api/holidays', {
@@ -274,6 +311,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
       setShowHolidayModal(false);
       setHolidayForm({ title: '', description: '' });
       fetchSlotsForDate(selectedDate);
+      if (onAttendanceSaved) onAttendanceSaved();
     } catch (err) {
       alert(err.message);
     } finally {
@@ -440,7 +478,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
 
   // Open confirmation modal
   const handleOpenReview = () => {
-    if (!selectedSlot) return;
+    if (!selectedSlot || loadingStudents || markableStudents.length === 0) return;
     setIsModalOpen(true);
   };
 
@@ -481,7 +519,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
       );
 
       // Refresh slot marked status & notify parent
-      fetchSlotsForDate(selectedDate);
+      fetchSlotsForDate(selectedDate, selectedSlot);
       if (onAttendanceSaved) onAttendanceSaved();
     } catch (err) {
       alert('Submission error: ' + err.message);
@@ -493,7 +531,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
   const filteredStudents = students.filter(s => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase().trim();
-    return s.name.toLowerCase().includes(q) || s.reg_no.includes(q) || s.reg_no_last3.includes(q);
+    return [s.name, s.reg_no, s.reg_no_last3].some(v => String(v || '').toLowerCase().includes(q));
   });
 
   const isStudentLateralBeforeJoin = (student) => {
@@ -566,12 +604,13 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
             <input
               type="date"
               value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
+              onChange={(e) => { if (e.target.value) setSelectedDate(e.target.value); }}
               className="bg-transparent border-0 text-xs font-bold text-slate-800 focus:ring-0 cursor-pointer"
             />
           </div>
 
-          {/* Holiday action button */}
+          {/* Holiday / schedule actions are Main CR/LR only */}
+          {!isBatchRole && (<>
           {dateData.is_holiday ? (
             <button
               type="button"
@@ -618,6 +657,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
             <PlusCircle className="w-3.5 h-3.5" />
             <span>+ Add Extra Class</span>
           </button>
+          </>)}
         </div>
       </div>
 
@@ -678,10 +718,19 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
             <div className="w-6 h-6 border-2 border-amber-600 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
             <p className="text-xs text-slate-500">Fetching scheduled classes...</p>
           </div>
+        ) : slotsError ? (
+          <div role="alert" className="p-8 text-center bg-rose-50 rounded-2xl border border-rose-200 space-y-3">
+            <p className="text-xs text-rose-800 font-semibold">Could not load classes: {slotsError}</p>
+            <button type="button" onClick={() => fetchSlotsForDate(selectedDate)} className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold cursor-pointer">
+              Try again
+            </button>
+          </div>
         ) : sortedSlots.length === 0 ? (
           <div className="p-8 text-center bg-white rounded-2xl border border-slate-200">
             <p className="text-xs text-slate-500 font-medium">
-              No classes scheduled on {dateData.day_name} in the timetable.
+              {isBatchRole
+                ? `No lab for your batch on ${dateData.day_name}. Batch CR/LR can mark only their own batch's labs.`
+                : `No classes scheduled on ${dateData.day_name} in the timetable. Use "+ Add Extra Class" or pick another date.`}
             </p>
           </div>
         ) : (
@@ -692,7 +741,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
               return (
                 <div
                   key={slotIdentity(slot)}
-                  onClick={() => { if (!dateData.is_holiday) handleSelectSlot(slot); }}
+                  onClick={() => { if (!dateData.is_holiday) { setSuccessMessage(''); handleSelectSlot(slot); } }}
                   className={`text-left p-3.5 rounded-2xl border transition relative overflow-hidden flex flex-col justify-between ${
                     dateData.is_holiday ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
                   } ${
@@ -755,14 +804,14 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                           <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded">
                             Cancelled
                           </span>
-                          <button
+                          {!isBatchRole && <button
                             type="button"
                             onClick={(e) => handleUndoCancellation(slot, e)}
                             className="text-[10px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-200 transition cursor-pointer"
                             title="Undo cancellation"
                           >
                             Undo
-                          </button>
+                          </button>}
                         </div>
                       ) : slot.is_marked ? (
                         <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded flex items-center gap-0.5">
@@ -842,7 +891,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                     Reset All Present
                   </button>
 
-                  <button
+                  {!isBatchRole && <button
                     type="button"
                     onClick={(e) => handleOpenCancelModal(selectedSlot, e)}
                     className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
@@ -850,9 +899,9 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                   >
                     <Ban className="w-3.5 h-3.5 text-rose-600" />
                     <span>Cancel Class</span>
-                  </button>
+                  </button>}
                 </>
-              ) : selectedSlot.is_cancelled ? (
+              ) : selectedSlot.is_cancelled && !isBatchRole ? (
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -888,14 +937,14 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                 Cancelled classes are strictly excluded from total conducted count. If this was cancelled by mistake, click below to restore it.
               </p>
               <div>
-                <button
+                {!isBatchRole && <button
                   type="button"
                   onClick={(e) => handleUndoCancellation(selectedSlot, e)}
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4" />
                   <span>Undo Class Cancellation</span>
-                </button>
+                </button>}
               </div>
             </div>
           ) : (isUpcomingDate || selectedSlot.is_upcoming) ? (
@@ -971,7 +1020,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                   </div>
                   <button
                     type="button"
-                    onClick={() => setIsEditingMarked(false)}
+                    onClick={cancelEdit}
                     className="text-amber-800 underline hover:text-amber-950 font-bold ml-2 shrink-0 cursor-pointer"
                   >
                     Cancel Edit
@@ -1002,6 +1051,19 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                 <div className="p-12 text-center">
                   <div className="w-8 h-8 border-2 border-amber-600 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
                   <p className="text-xs text-slate-500">Loading student roster...</p>
+                </div>
+              ) : rosterError ? (
+                <div role="alert" className="p-8 text-center bg-rose-50 rounded-2xl border border-rose-200 space-y-3">
+                  <p className="text-xs text-rose-800 font-semibold">Could not load students: {rosterError}</p>
+                  <button type="button" onClick={() => handleSelectSlot(selectedSlot)} className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold cursor-pointer">
+                    Try again
+                  </button>
+                </div>
+              ) : students.length === 0 ? (
+                <div className="p-8 text-center bg-amber-50 rounded-2xl border border-amber-200">
+                  <p className="text-xs text-amber-900 font-semibold">
+                    No students found for {selectedSlot.batch === 'All' ? 'this class' : selectedSlot.batch}. Check the Student Roster tab and each student's batch.
+                  </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 max-h-[480px] overflow-y-auto p-1">
@@ -1069,7 +1131,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
                 <button
                   type="button"
                   onClick={handleOpenReview}
-                  disabled={markableStudents.length === 0}
+                  disabled={loadingStudents || markableStudents.length === 0}
                   className="px-6 py-3 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-md transition flex items-center justify-center space-x-2 disabled:opacity-50 cursor-pointer"
                 >
                   <span>{selectedSlot.is_marked ? 'Review & Save Modified Attendance' : 'Review & Submit Attendance'}</span>
@@ -1091,7 +1153,7 @@ export default function AttendanceMarker({ currentMonth, onAttendanceSaved, toke
         date={selectedDate}
         dayName={dateData.day_name}
         absentStudents={absentList}
-        totalEligible={students.length}
+        totalEligible={markableStudents.length}
         submitting={submitting}
       />
 

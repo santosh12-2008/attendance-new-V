@@ -81,7 +81,7 @@ export default function TimetableManager({ onTimetableUpdated, token }) {
     if (!window.confirm('Delete this timetable slot?')) return;
     try {
       const res = await fetch(`/api/timetable/${slotId}`, { method: 'DELETE', headers: authHeaders });
-      if (!res.ok) throw new Error('Failed to delete slot');
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || 'Failed to delete slot');
       fetchData();
       if (onTimetableUpdated) onTimetableUpdated();
     } catch (err) {
@@ -134,7 +134,7 @@ export default function TimetableManager({ onTimetableUpdated, token }) {
     if (!window.confirm('Are you sure you want to delete this subject?')) return;
     try {
       const res = await fetch(`/api/subjects/${subjectId}`, { method: 'DELETE', headers: authHeaders });
-      if (!res.ok) throw new Error('Failed to delete subject');
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || 'Failed to delete subject');
       fetchData();
       if (onTimetableUpdated) onTimetableUpdated();
     } catch (err) {

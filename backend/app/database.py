@@ -671,35 +671,22 @@ def init_db():
                 holiday_session_ids
             )
 
-        # Attendance integrity repair: an older frontend could change the batch of
-        # a Lab session after it was opened. Such a session is unsafe to count because
-        # its records belong to the wrong roster. Isolate it by cancelling it and
-        # removing its records. The CR can then re-mark the class using the timetable
-        # batch. This is idempotent and only touches provably inconsistent Lab sessions.
+        # A session that no longer matches its weekly slot (the timetable was edited
+        # after it was recorded) is real history. Unlink it from the slot and keep
+        # every record. This used to delete the attendance on each restart.
         cursor.execute("""
-            SELECT a.id
-            FROM attendance_sessions a
-            JOIN timetable_slots t ON t.id = a.slot_id
-            WHERE a.slot_type = 'Lab'
-              AND t.slot_type = 'Lab'
-              AND TRIM(COALESCE(a.batch, '')) <> TRIM(COALESCE(t.batch, ''))
-              AND (a.is_cancelled IS NULL OR a.is_cancelled = 0)
+            UPDATE attendance_sessions
+            SET start_time = COALESCE(NULLIF(start_time, ''), (SELECT start_time FROM timetable_slots t WHERE t.id = slot_id)),
+                end_time = COALESCE(NULLIF(end_time, ''), (SELECT end_time FROM timetable_slots t WHERE t.id = slot_id)),
+                slot_id = NULL
+            WHERE id IN (
+                SELECT a.id FROM attendance_sessions a
+                JOIN timetable_slots t ON t.id = a.slot_id
+                WHERE a.subject_id <> t.subject_id
+                   OR a.slot_type <> t.slot_type
+                   OR TRIM(COALESCE(a.batch, '')) <> TRIM(COALESCE(t.batch, ''))
+            )
         """)
-        corrupt_lab_session_ids = [r["id"] for r in cursor.fetchall()]
-        if corrupt_lab_session_ids:
-            placeholders = ",".join("?" for _ in corrupt_lab_session_ids)
-            cursor.execute(
-                f"DELETE FROM attendance_records WHERE session_id IN ({placeholders})",
-                corrupt_lab_session_ids
-            )
-            cursor.execute(
-                f"""UPDATE attendance_sessions
-                    SET is_cancelled = 1,
-                        cancellation_reason = 'Attendance integrity repair: Lab batch did not match timetable. Please re-mark this class.',
-                        marked_by = 'SYSTEM'
-                    WHERE id IN ({placeholders})""",
-                corrupt_lab_session_ids
-            )
 
         # Prevent duplicate attendance sessions for one timetable slot on one date.
         # Extra/custom sessions have slot_id NULL and remain outside this constraint.

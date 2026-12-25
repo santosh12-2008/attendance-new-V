@@ -358,6 +358,7 @@ export default function CrDashboard({ user, token, currentMonth, activeSemester 
           <AttendanceMarker
             currentMonth={currentMonth}
             token={token}
+            isBatchRole={isBatchRole}
             onAttendanceSaved={fetchOverview}
           />
         )}

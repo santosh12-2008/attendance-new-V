@@ -3,6 +3,7 @@ import Header from './components/Header';
 import LoginView from './components/LoginView';
 import StudentDashboard from './components/StudentDashboard';
 import CrDashboard from './components/CrDashboard';
+import { onSessionChange } from './utils/authFetch';
 
 export default function App() {
   const [user, setUser] = useState(() => {
@@ -82,127 +83,8 @@ export default function App() {
     };
   }, []);
 
-  // Authentication is deliberately handled in one place. Access tokens are short-lived,
-  // but the refresh token lets the portal renew them automatically. A 401 therefore does
-  // not randomly break a dashboard, attendance marker, backup download, or semester switch.
-  // Only a genuinely expired refresh session sends the user back to login.
-  useEffect(() => {
-    const originalFetch = window.fetch.bind(window);
-    let refreshPromise = null;
-
-    const readStoredUser = () => {
-      try {
-        const raw = sessionStorage.getItem('knowurattendance_user') || localStorage.getItem('knowurattendance_user');
-        return raw ? JSON.parse(raw) : null;
-      } catch { return null; }
-    };
-
-    const saveStoredUser = (nextUser) => {
-      if (!nextUser) return;
-      const admin = ['cr', 'main_lr', 'batch_cr', 'batch_lr', 'admin'].includes(nextUser.role);
-      const serialized = JSON.stringify(nextUser);
-      if (admin) {
-        sessionStorage.setItem('knowurattendance_user', serialized);
-        localStorage.removeItem('knowurattendance_user');
-      } else {
-        localStorage.setItem('knowurattendance_user', serialized);
-        sessionStorage.removeItem('knowurattendance_user');
-      }
-      localStorage.setItem('attendance_token', nextUser.token || '');
-    };
-
-    const renewAccessToken = async () => {
-      if (refreshPromise) return refreshPromise;
-      const stored = readStoredUser();
-      const refreshToken = stored?.refresh_token;
-      const legacyAccessToken = stored?.token;
-      if (!refreshToken && !legacyAccessToken) return null;
-
-      refreshPromise = (async () => {
-        try {
-          const res = await originalFetch('/api/auth/refresh', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : { access_token: legacyAccessToken })
-          });
-          if (!res.ok) return null;
-          const data = await res.json();
-          if (!data?.token) return null;
-          const nextUser = { ...stored, token: data.token, refresh_token: data.refresh_token || stored.refresh_token };
-          saveStoredUser(nextUser);
-          setUser(nextUser);
-          return data.token;
-        } catch {
-          return null;
-        } finally {
-          refreshPromise = null;
-        }
-      })();
-      return refreshPromise;
-    };
-
-    window.fetch = async (...args) => {
-      let requestArgs = args;
-      try {
-        const input = args[0];
-        const url = typeof input === 'string' ? input : (input?.url || '');
-        const isOwnApi = url.startsWith('/api/');
-        const isPublicAuth = url.includes('/api/auth/login') || url.includes('/api/auth/refresh') || url.includes('/api/auth/password-reset') || url.includes('/api/auth/first-login');
-        if (isOwnApi && !isPublicAuth) {
-          const stored = readStoredUser();
-          if (stored?.token) {
-            const init = args[1] ? { ...args[1] } : {};
-            const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
-            if (!headers.has('Authorization')) headers.set('Authorization', `Bearer ${stored.token}`);
-            init.headers = headers;
-            requestArgs = [input, init];
-          }
-        }
-      } catch {}
-      const response = await originalFetch(...requestArgs);
-      try {
-        const input = args[0];
-        const url = typeof input === 'string' ? input : (input?.url || '');
-        const isOwnApi = url.startsWith('/api/');
-        const isAuthRoute = url.includes('/api/auth/login') || url.includes('/api/auth/refresh') || url.includes('/api/auth/password-reset') || url.includes('/api/auth/first-login');
-
-        if (isOwnApi && !isAuthRoute && response.status === 401) {
-          const stored = readStoredUser();
-          if (stored?.refresh_token || stored?.token) {
-            const freshToken = await renewAccessToken();
-            if (freshToken) {
-              let init = args[1] ? { ...args[1] } : {};
-              const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
-              headers.set('Authorization', `Bearer ${freshToken}`);
-              init.headers = headers;
-              return originalFetch(input, init);
-            }
-          }
-          // The refresh session itself is genuinely dead. Clear the stale session so the
-          // UI never remains in a half-working state.
-          sessionStorage.removeItem('knowurattendance_user');
-          localStorage.removeItem('knowurattendance_user');
-          localStorage.removeItem('attendance_token');
-          setUser(null);
-        }
-      } catch {
-        // Authentication recovery must never break the original network response.
-      }
-      return response;
-    };
-
-    // Refresh well before the 30-day access token reaches its boundary. This is a quiet
-    // background renewal, not a user-facing logout/login cycle. The long-lived session
-    // token is used only to mint a fresh access token.
-    const proactiveRefresh = window.setInterval(() => {
-      renewAccessToken();
-    }, 12 * 60 * 60 * 1000);
-
-    return () => {
-      window.clearInterval(proactiveRefresh);
-      window.fetch = originalFetch;
-    };
-  }, []);
+  // Token attach/renewal lives in utils/authFetch.js (installed before first render).
+  useEffect(() => onSessionChange(setUser), []);
 
   const handleLoginSuccess = (userData) => {
     setUser(userData);
